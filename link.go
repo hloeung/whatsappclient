@@ -40,8 +40,8 @@ func (c *Client) linkInternal(ctx context.Context, phoneNumber, deviceName strin
 		return nil, "", errors.New("whatsappclient: StatePath must be configured")
 	}
 
-	password := strings.TrimSpace(c.cred.Password)
-	if password == "" {
+	password := c.cred.Password
+	if strings.TrimSpace(password) == "" {
 		var genErr error
 
 		password, genErr = generatePassword()
@@ -67,20 +67,24 @@ func (c *Client) linkInternal(ctx context.Context, phoneNumber, deviceName strin
 
 	devicePropsMu.Lock()
 	store.DeviceProps.Os = new(deviceName)
-	devicePropsMu.Unlock()
 
 	device := container.NewDevice()
 	wa := whatsmeow.NewClient(device, newWALogger(c.apiLogger, "whatsmeow"))
 
 	qrChan, err := wa.GetQRChannel(ctx)
 	if err != nil {
+		devicePropsMu.Unlock()
+
 		return nil, "", fmt.Errorf("whatsappclient: get QR channel: %w", err)
 	}
 
 	err = wa.ConnectContext(ctx)
+	devicePropsMu.Unlock()
+
 	if err != nil {
 		return nil, "", fmt.Errorf("whatsappclient: connect for pairing: %w", err)
 	}
+
 	defer wa.Disconnect()
 
 	pairCodeSent := false

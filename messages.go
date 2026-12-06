@@ -31,7 +31,7 @@ func (c *Client) sendTextMessage(ctx context.Context, targetID, text string, isG
 		return nil, errors.New("whatsappclient: not logged in")
 	}
 
-	targetJID, err := parseTargetJID(targetID, isGroup)
+	targetJID, err := c.resolveSendTarget(ctx, targetID, isGroup)
 	if err != nil {
 		return nil, err
 	}
@@ -82,6 +82,19 @@ func (c *Client) sendTextMessage(ctx context.Context, targetID, text string, isG
 	c.msgCache.Add(targetJID.String()+":"+resp.ID, post)
 
 	return post, nil
+}
+
+func (c *Client) resolveSendTarget(ctx context.Context, targetID string, isGroup bool) (types.JID, error) {
+	targetJID, err := parseTargetJID(targetID, isGroup)
+	if err != nil {
+		return types.EmptyJID, err
+	}
+
+	if !isGroup {
+		targetJID, _ = c.resolveCanonicalJID(ctx, targetJID, types.EmptyJID)
+	}
+
+	return targetJID, nil
 }
 
 func parseTargetJID(target string, isGroup bool) (types.JID, error) {

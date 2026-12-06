@@ -63,8 +63,10 @@ type Client struct {
 	OnPairCode   func(pairCode string)
 
 	//nolint:containedctx // Tied to the lifecycle of the persistent client session, matching matterclient.
-	Ctx         context.Context
-	loginCancel context.CancelFunc
+	Ctx          context.Context
+	loginCancel  context.CancelFunc
+	loggedOut    bool
+	connectReady chan error
 
 	connected atomic.Bool
 
@@ -191,8 +193,20 @@ func (c *Client) Login(ctx context.Context) error {
 	wa := whatsmeow.NewClient(device, newWALogger(c.apiLogger, "whatsmeow"))
 
 	me := deviceToUser(device)
+	readyCh := make(chan error, 1)
 
 	c.Lock()
+	if c.loggedOut {
+		c.Unlock()
+		cancel()
+
+		_ = rawDB.Close()
+
+		lock.Release()
+
+		return context.Canceled
+	}
+
 	c.Ctx = loginCtx
 	c.loginCancel = cancel
 	c.lock = lock
@@ -200,6 +214,7 @@ func (c *Client) Login(ctx context.Context) error {
 	c.container = container
 	c.wa = wa
 	c.User = me
+	c.connectReady = readyCh
 	c.Unlock()
 
 	c.CacheUser(me)
@@ -207,11 +222,8 @@ func (c *Client) Login(ctx context.Context) error {
 	handlerID := wa.AddEventHandler(c.handleWhatsAppEvent)
 
 	c.Lock()
-	c.handlerID = handlerID
-	c.Unlock()
-
-	err = wa.ConnectContext(loginCtx)
-	if err != nil {
+	if c.loggedOut || c.wa != wa {
+		c.Unlock()
 		wa.RemoveEventHandler(handlerID)
 		cancel()
 
@@ -219,10 +231,31 @@ func (c *Client) Login(ctx context.Context) error {
 
 		lock.Release()
 
+		return context.Canceled
+	}
+
+	c.handlerID = handlerID
+	c.Unlock()
+
+	err = wa.ConnectContext(loginCtx)
+	if err != nil {
+		c.teardownSession(wa, handlerID)
+
 		return fmt.Errorf("whatsappclient: connect: %w", err)
 	}
 
-	c.connected.Store(true)
+	select {
+	case readyErr := <-readyCh:
+		if readyErr != nil {
+			c.teardownSession(wa, handlerID)
+
+			return readyErr
+		}
+	case <-loginCtx.Done():
+		c.teardownSession(wa, handlerID)
+
+		return loginCtx.Err()
+	}
 
 	// Hydrate contacts from local SQLite store and joined groups from WhatsApp.
 	c.SyncContacts(loginCtx)
@@ -231,22 +264,100 @@ func (c *Client) Login(ctx context.Context) error {
 	return nil
 }
 
+func (c *Client) signalConnectReady(err error) {
+	c.Lock()
+	ch := c.connectReady
+	c.connectReady = nil
+	c.Unlock()
+
+	if ch != nil {
+		select {
+		case ch <- err:
+		default:
+		}
+	}
+}
+
+func (c *Client) teardownSession(expectedWA *whatsmeow.Client, expectedHandlerID uint32) {
+	c.connected.Store(false)
+
+	c.Lock()
+	if c.wa != expectedWA {
+		c.Unlock()
+
+		return
+	}
+
+	cancel := c.loginCancel
+	c.loginCancel = nil
+	c.Ctx = nil
+	c.connectReady = nil
+	wa := c.wa
+	c.wa = nil
+	handlerID := c.handlerID
+	c.handlerID = 0
+	c.container = nil
+	rawDB := c.rawDB
+	c.rawDB = nil
+	lock := c.lock
+	c.lock = nil
+	c.User = nil
+	c.Unlock()
+
+	if handlerID == 0 {
+		handlerID = expectedHandlerID
+	}
+
+	if cancel != nil {
+		cancel()
+	}
+
+	if wa != nil {
+		if handlerID != 0 {
+			wa.RemoveEventHandler(handlerID)
+		}
+
+		wa.Disconnect()
+	}
+
+	if rawDB != nil {
+		_ = rawDB.Close()
+	}
+
+	if lock != nil {
+		lock.Release()
+	}
+}
+
 // Logout disconnects whatsmeow, closes the SQLite store, and releases the session lock.
 func (c *Client) Logout(_ context.Context) error {
 	c.connected.Store(false)
 
 	c.Lock()
+	c.loggedOut = true
 	cancel := c.loginCancel
 	c.loginCancel = nil
+	c.Ctx = nil
+	readyCh := c.connectReady
+	c.connectReady = nil
 	wa := c.wa
 	c.wa = nil
 	handlerID := c.handlerID
 	c.handlerID = 0
+	c.container = nil
 	rawDB := c.rawDB
 	c.rawDB = nil
 	lock := c.lock
 	c.lock = nil
+	c.User = nil
 	c.Unlock()
+
+	if readyCh != nil {
+		select {
+		case readyCh <- context.Canceled:
+		default:
+		}
+	}
 
 	if cancel != nil {
 		cancel()
@@ -306,7 +417,12 @@ func (c *Client) openStore(ctx context.Context, statePath string) (*sql.DB, *sql
 		return nil, nil, fmt.Errorf("whatsappclient: upgrade sqlite schema: %w", err)
 	}
 
-	_ = restrictSQLiteSidecarPerms(statePath)
+	err = restrictSQLiteSidecarPerms(statePath)
+	if err != nil {
+		_ = rawDB.Close()
+
+		return nil, nil, err
+	}
 
 	return rawDB, container, nil
 }
@@ -340,9 +456,15 @@ func restrictSQLiteSidecarPerms(statePath string) error {
 		sidecar := statePath + suffix
 
 		f, err := os.OpenFile(sidecar, os.O_CREATE|os.O_RDWR, 0o600)
-		if err == nil {
-			_ = f.Close()
-			_ = os.Chmod(sidecar, 0o600)
+		if err != nil {
+			return fmt.Errorf("whatsappclient: open sqlite sidecar %s: %w", suffix, err)
+		}
+
+		_ = f.Close()
+
+		err = os.Chmod(sidecar, 0o600)
+		if err != nil {
+			return fmt.Errorf("whatsappclient: chmod sqlite sidecar %s: %w", suffix, err)
 		}
 	}
 
