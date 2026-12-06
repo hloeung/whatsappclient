@@ -85,11 +85,14 @@ func (c *Client) linkInternal(ctx context.Context, phoneNumber, deviceName strin
 		}
 	}()
 
+	linkCtx, linkCancel := context.WithCancel(ctx)
+
 	devicePropsMu.Lock()
 	store.DeviceProps.Os = new(deviceName)
 
 	device := container.NewDevice()
 	wa := whatsmeow.NewClient(device, newWALogger(c.apiLogger, "whatsmeow"))
+	wa.BackgroundEventCtx = linkCtx
 	wa.PrePairCallback = func(jid types.JID, _, _ string) bool {
 		linkLockMu.Lock()
 		if linkClosed || ctx.Err() != nil {
@@ -122,21 +125,25 @@ func (c *Client) linkInternal(ctx context.Context, phoneNumber, deviceName strin
 		return true
 	}
 
-	qrChan, err := wa.GetQRChannel(ctx)
+	qrChan, err := wa.GetQRChannel(linkCtx)
 	if err != nil {
 		devicePropsMu.Unlock()
+		linkCancel()
 
 		return nil, "", fmt.Errorf("whatsappclient: get QR channel: %w", err)
 	}
 
-	err = wa.ConnectContext(ctx)
+	err = wa.ConnectContext(linkCtx)
 	devicePropsMu.Unlock()
 
 	if err != nil {
+		linkCancel()
+
 		return nil, "", fmt.Errorf("whatsappclient: connect for pairing: %w", err)
 	}
 
 	defer wa.Disconnect()
+	defer linkCancel()
 
 	pairCodeSent := false
 

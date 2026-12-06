@@ -68,6 +68,7 @@ type Client struct {
 	stopCleanup  func() bool
 	sessionGen   uint64
 	connectReady chan error
+	teardownDone chan struct{}
 
 	connected atomic.Bool
 
@@ -174,6 +175,7 @@ func (c *Client) Login(ctx context.Context) error {
 
 	loginCtx, cancel := context.WithCancel(ctx)
 	wa := whatsmeow.NewClient(device, newWALogger(c.apiLogger, "whatsmeow"))
+	wa.BackgroundEventCtx = loginCtx
 
 	me := deviceToUser(device)
 	readyCh := make(chan error, 1)
@@ -245,6 +247,13 @@ func (c *Client) Login(ctx context.Context) error {
 	// Hydrate contacts from local SQLite store and joined groups from WhatsApp.
 	c.SyncContacts(loginCtx)
 	c.SyncGroups(loginCtx)
+
+	ctxErr := loginCtx.Err()
+	if ctxErr != nil {
+		c.teardownSession(wa, handlerID)
+
+		return ctxErr
+	}
 
 	return nil
 }
@@ -404,7 +413,18 @@ func (c *Client) teardownSession(expectedWA *whatsmeow.Client, expectedHandlerID
 	}
 
 	res := c.takeSessionResourcesLocked()
+	done := make(chan struct{})
+	c.teardownDone = done
 	c.Unlock()
+
+	defer func() {
+		close(done)
+		c.Lock()
+		if c.teardownDone == done {
+			c.teardownDone = nil
+		}
+		c.Unlock()
+	}()
 
 	if res.handlerID == 0 {
 		res.handlerID = expectedHandlerID
@@ -419,9 +439,31 @@ func (c *Client) Logout(_ context.Context) error {
 	c.Lock()
 	c.sessionGen++
 	res := c.takeSessionResourcesLocked()
+	inFlight := c.teardownDone
+
+	var done chan struct{}
+	if res.wa != nil || res.rawDB != nil || res.lock != nil {
+		done = make(chan struct{})
+		c.teardownDone = done
+	}
 	c.Unlock()
 
-	c.releaseSessionResources(res)
+	if done != nil {
+		c.releaseSessionResources(res)
+		close(done)
+
+		c.Lock()
+		if c.teardownDone == done {
+			c.teardownDone = nil
+		}
+		c.Unlock()
+
+		return nil
+	}
+
+	if inFlight != nil {
+		<-inFlight
+	}
 
 	return nil
 }
