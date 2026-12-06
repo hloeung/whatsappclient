@@ -165,29 +165,7 @@ func (c *Client) Login(ctx context.Context) error {
 		return err
 	}
 
-	device, err := c.loadDevice(ctx, container, c.cred.Account)
-	if err != nil {
-		_ = rawDB.Close()
-
-		return err
-	}
-
-	if device == nil || device.ID == nil {
-		_ = rawDB.Close()
-
-		return ErrNotLinked
-	}
-
-	canonicalJID := device.ID.ToNonAD().String()
-
-	err = verifyDevicePassword(ctx, rawDB, canonicalJID, c.cred.Password)
-	if err != nil {
-		_ = rawDB.Close()
-
-		return err
-	}
-
-	lock, err := acquireSessionLock(c.cred.StatePath, canonicalJID)
+	device, lock, err := c.openLockedDevice(ctx, container, rawDB)
 	if err != nil {
 		_ = rawDB.Close()
 
@@ -269,6 +247,48 @@ func (c *Client) Login(ctx context.Context) error {
 	c.SyncGroups(loginCtx)
 
 	return nil
+}
+
+func (c *Client) openLockedDevice(ctx context.Context, container *sqlstore.Container, rawDB *sql.DB) (*store.Device, *sessionLock, error) {
+	device, err := c.loadDevice(ctx, container, c.cred.Account)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	if device == nil || device.ID == nil {
+		return nil, nil, ErrNotLinked
+	}
+
+	canonicalJID := device.ID.ToNonAD().String()
+
+	lock, err := acquireSessionLock(c.cred.StatePath, canonicalJID)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	// Reload the device and verify its password while holding the exclusive account lock
+	// so a concurrent LINK cannot swap keys or credentials between check and lock acquisition.
+	device, err = c.loadDevice(ctx, container, canonicalJID)
+	if err != nil {
+		lock.Release()
+
+		return nil, nil, err
+	}
+
+	if device == nil || device.ID == nil {
+		lock.Release()
+
+		return nil, nil, ErrNotLinked
+	}
+
+	err = verifyDevicePassword(ctx, rawDB, canonicalJID, c.cred.Password)
+	if err != nil {
+		lock.Release()
+
+		return nil, nil, err
+	}
+
+	return device, lock, nil
 }
 
 func (c *Client) registerSessionCleanup(loginCtx context.Context, wa *whatsmeow.Client, handlerID uint32) {
@@ -454,9 +474,9 @@ func (c *Client) openStore(ctx context.Context, statePath string) (*sql.DB, *sql
 func restrictStateFilePerms(statePath string) error {
 	dir := filepath.Dir(statePath)
 	if dir != "" && dir != "." {
-		err := os.MkdirAll(dir, 0o700)
+		err := restrictDirPerms(dir)
 		if err != nil {
-			return fmt.Errorf("whatsappclient: create state directory: %w", err)
+			return err
 		}
 	}
 
@@ -467,9 +487,9 @@ func restrictStateFilePerms(statePath string) error {
 
 	_ = f.Close()
 
-	err = os.Chmod(statePath, 0o600)
+	err = restrictFilePerms(statePath)
 	if err != nil {
-		return fmt.Errorf("whatsappclient: chmod state file: %w", err)
+		return err
 	}
 
 	return restrictSQLiteSidecarPerms(statePath)
@@ -486,9 +506,9 @@ func restrictSQLiteSidecarPerms(statePath string) error {
 
 		_ = f.Close()
 
-		err = os.Chmod(sidecar, 0o600)
+		err = restrictFilePerms(sidecar)
 		if err != nil {
-			return fmt.Errorf("whatsappclient: chmod sqlite sidecar %s: %w", suffix, err)
+			return err
 		}
 	}
 

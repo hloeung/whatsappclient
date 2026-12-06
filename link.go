@@ -9,6 +9,7 @@ import (
 
 	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/store"
+	"go.mau.fi/whatsmeow/store/sqlstore"
 	"go.mau.fi/whatsmeow/types"
 )
 
@@ -69,10 +70,12 @@ func (c *Client) linkInternal(ctx context.Context, phoneNumber, deviceName strin
 	var (
 		linkLockMu sync.Mutex
 		linkLock   *sessionLock
+		linkClosed bool
 	)
 
 	defer func() {
 		linkLockMu.Lock()
+		linkClosed = true
 		l := linkLock
 		linkLock = nil
 		linkLockMu.Unlock()
@@ -88,12 +91,27 @@ func (c *Client) linkInternal(ctx context.Context, phoneNumber, deviceName strin
 	device := container.NewDevice()
 	wa := whatsmeow.NewClient(device, newWALogger(c.apiLogger, "whatsmeow"))
 	wa.PrePairCallback = func(jid types.JID, _, _ string) bool {
+		linkLockMu.Lock()
+		if linkClosed || ctx.Err() != nil {
+			linkLockMu.Unlock()
+
+			return false
+		}
+		linkLockMu.Unlock()
+
 		lock, lockErr := acquireSessionLock(c.cred.StatePath, jid.ToNonAD().String())
 		if lockErr != nil {
 			return false
 		}
 
 		linkLockMu.Lock()
+		if linkClosed || ctx.Err() != nil {
+			linkLockMu.Unlock()
+			lock.Release()
+
+			return false
+		}
+
 		if linkLock != nil {
 			linkLock.Release()
 		}
@@ -144,6 +162,12 @@ func (c *Client) linkInternal(ctx context.Context, phoneNumber, deviceName strin
 
 				u := deviceToUser(device)
 
+				// Replace any prior device rows for the same account while holding the account lock.
+				pruneErr := pruneReplacedAccountDevices(ctx, container, u.JID, device.ID.String())
+				if pruneErr != nil {
+					return nil, "", pruneErr
+				}
+
 				saveErr := saveDevicePassword(ctx, rawDB, u.JID, password)
 				if saveErr != nil {
 					return nil, "", saveErr
@@ -193,6 +217,28 @@ func (c *Client) handleQRCodeEvent(ctx context.Context, wa *whatsmeow.Client, ph
 		c.OnPairCode(code)
 	} else if c.OnLinkPrompt != nil {
 		c.OnLinkPrompt(code)
+	}
+
+	return nil
+}
+
+func pruneReplacedAccountDevices(ctx context.Context, container *sqlstore.Container, canonicalJID, keepFullJID string) error {
+	devices, err := container.GetAllDevices(ctx)
+	if err != nil {
+		return fmt.Errorf("whatsappclient: list devices for replacement: %w", err)
+	}
+
+	for _, dev := range devices {
+		if dev == nil || dev.ID == nil {
+			continue
+		}
+
+		if dev.ID.ToNonAD().String() == canonicalJID && dev.ID.String() != keepFullJID {
+			delErr := container.DeleteDevice(ctx, dev)
+			if delErr != nil {
+				return fmt.Errorf("whatsappclient: remove replaced device %s: %w", dev.ID.String(), delErr)
+			}
+		}
 	}
 
 	return nil
