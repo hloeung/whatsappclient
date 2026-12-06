@@ -65,6 +65,7 @@ type Client struct {
 	//nolint:containedctx // Tied to the lifecycle of the persistent client session, matching matterclient.
 	Ctx          context.Context
 	loginCancel  context.CancelFunc
+	stopCleanup  func() bool
 	loggedOut    bool
 	connectReady chan error
 
@@ -257,11 +258,28 @@ func (c *Client) Login(ctx context.Context) error {
 		return loginCtx.Err()
 	}
 
+	c.registerSessionCleanup(loginCtx, wa, handlerID)
+
 	// Hydrate contacts from local SQLite store and joined groups from WhatsApp.
 	c.SyncContacts(loginCtx)
 	c.SyncGroups(loginCtx)
 
 	return nil
+}
+
+func (c *Client) registerSessionCleanup(loginCtx context.Context, wa *whatsmeow.Client, handlerID uint32) {
+	// Ensure session resources are released if loginCtx is canceled after Login returns.
+	stopCleanup := context.AfterFunc(loginCtx, func() {
+		c.teardownSession(wa, handlerID)
+	})
+
+	c.Lock()
+	if c.wa == wa {
+		c.stopCleanup = stopCleanup
+	} else {
+		stopCleanup()
+	}
+	c.Unlock()
 }
 
 func (c *Client) signalConnectReady(err error) {
@@ -278,9 +296,82 @@ func (c *Client) signalConnectReady(err error) {
 	}
 }
 
-func (c *Client) teardownSession(expectedWA *whatsmeow.Client, expectedHandlerID uint32) {
-	c.connected.Store(false)
+type sessionResources struct {
+	cancel      context.CancelFunc
+	stopCleanup func() bool
+	readyCh     chan error
+	wa          *whatsmeow.Client
+	handlerID   uint32
+	rawDB       *sql.DB
+	lock        *sessionLock
+}
 
+func (c *Client) takeSessionResourcesLocked() sessionResources {
+	res := sessionResources{
+		cancel:      c.loginCancel,
+		stopCleanup: c.stopCleanup,
+		readyCh:     c.connectReady,
+		wa:          c.wa,
+		handlerID:   c.handlerID,
+		rawDB:       c.rawDB,
+		lock:        c.lock,
+	}
+
+	c.connected.Store(false)
+	c.loginCancel = nil
+	c.stopCleanup = nil
+	c.Ctx = nil
+	c.connectReady = nil
+	c.wa = nil
+	c.handlerID = 0
+	c.container = nil
+	c.rawDB = nil
+	c.lock = nil
+	c.User = nil
+
+	return res
+}
+
+func (c *Client) releaseSessionResources(res sessionResources) {
+	if res.stopCleanup != nil {
+		res.stopCleanup()
+	}
+
+	if res.readyCh != nil {
+		select {
+		case res.readyCh <- context.Canceled:
+		default:
+		}
+	}
+
+	if res.cancel != nil {
+		res.cancel()
+	}
+
+	if res.wa != nil {
+		if res.handlerID != 0 {
+			res.wa.RemoveEventHandler(res.handlerID)
+		}
+
+		res.wa.Disconnect()
+	}
+
+	c.Lock()
+	if c.wa == nil {
+		c.connected.Store(false)
+	}
+	c.Unlock()
+
+	if res.rawDB != nil {
+		_ = res.rawDB.Close()
+	}
+
+	if res.lock != nil {
+		res.lock.Release()
+	}
+}
+
+func (c *Client) teardownSession(expectedWA *whatsmeow.Client, expectedHandlerID uint32) {
 	c.Lock()
 	if c.wa != expectedWA {
 		c.Unlock()
@@ -288,96 +379,25 @@ func (c *Client) teardownSession(expectedWA *whatsmeow.Client, expectedHandlerID
 		return
 	}
 
-	cancel := c.loginCancel
-	c.loginCancel = nil
-	c.Ctx = nil
-	c.connectReady = nil
-	wa := c.wa
-	c.wa = nil
-	handlerID := c.handlerID
-	c.handlerID = 0
-	c.container = nil
-	rawDB := c.rawDB
-	c.rawDB = nil
-	lock := c.lock
-	c.lock = nil
-	c.User = nil
+	res := c.takeSessionResourcesLocked()
 	c.Unlock()
 
-	if handlerID == 0 {
-		handlerID = expectedHandlerID
+	if res.handlerID == 0 {
+		res.handlerID = expectedHandlerID
 	}
 
-	if cancel != nil {
-		cancel()
-	}
-
-	if wa != nil {
-		if handlerID != 0 {
-			wa.RemoveEventHandler(handlerID)
-		}
-
-		wa.Disconnect()
-	}
-
-	if rawDB != nil {
-		_ = rawDB.Close()
-	}
-
-	if lock != nil {
-		lock.Release()
-	}
+	res.readyCh = nil
+	c.releaseSessionResources(res)
 }
 
 // Logout disconnects whatsmeow, closes the SQLite store, and releases the session lock.
 func (c *Client) Logout(_ context.Context) error {
-	c.connected.Store(false)
-
 	c.Lock()
 	c.loggedOut = true
-	cancel := c.loginCancel
-	c.loginCancel = nil
-	c.Ctx = nil
-	readyCh := c.connectReady
-	c.connectReady = nil
-	wa := c.wa
-	c.wa = nil
-	handlerID := c.handlerID
-	c.handlerID = 0
-	c.container = nil
-	rawDB := c.rawDB
-	c.rawDB = nil
-	lock := c.lock
-	c.lock = nil
-	c.User = nil
+	res := c.takeSessionResourcesLocked()
 	c.Unlock()
 
-	if readyCh != nil {
-		select {
-		case readyCh <- context.Canceled:
-		default:
-		}
-	}
-
-	if cancel != nil {
-		cancel()
-	}
-
-	if wa != nil {
-		if handlerID != 0 {
-			wa.RemoveEventHandler(handlerID)
-		}
-
-		wa.Disconnect()
-	}
-
-	if rawDB != nil {
-		_ = rawDB.Close()
-	}
-
-	if lock != nil {
-		lock.Release()
-	}
+	c.releaseSessionResources(res)
 
 	return nil
 }

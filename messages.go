@@ -109,7 +109,16 @@ func parseTargetJID(target string, isGroup bool) (types.JID, error) {
 			return types.EmptyJID, fmt.Errorf("whatsappclient: invalid target JID %q: %w", target, err)
 		}
 
-		return jid.ToNonAD(), nil
+		jid = jid.ToNonAD()
+		if isGroup && jid.Server != types.GroupServer {
+			return types.EmptyJID, fmt.Errorf("whatsappclient: group target %q is not a group JID", target)
+		}
+
+		if !isGroup && (jid.Server == types.GroupServer || isIgnoredJID(jid)) {
+			return types.EmptyJID, fmt.Errorf("whatsappclient: direct message target %q is not a user JID", target)
+		}
+
+		return jid, nil
 	}
 
 	if isGroup {

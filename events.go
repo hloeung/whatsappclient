@@ -2,6 +2,7 @@ package whatsappclient
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -20,8 +21,10 @@ func (c *Client) handleWhatsAppEvent(rawEvt any) {
 		if cb := c.OnConnect; cb != nil {
 			go cb()
 		}
-	case *events.Disconnected, *events.StreamReplaced:
+	case *events.Disconnected:
 		c.notifyDisconnect(EventDisconnected, nil, false)
+	case *events.StreamReplaced:
+		c.notifyDisconnect(EventDisconnected, errors.New("whatsappclient: stream replaced by another connection"), true)
 	case *events.LoggedOut:
 		c.notifyDisconnect(EventLoggedOut, ErrAuthExpired, true)
 	case *events.ClientOutdated:

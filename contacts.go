@@ -45,6 +45,10 @@ func (c *Client) CacheUser(u *User) {
 
 func mergeUser(existing, incoming *User) *User {
 	merged := *existing
+	if incoming.JID != "" {
+		merged.JID = incoming.JID
+	}
+
 	if incoming.LID != "" {
 		merged.LID = incoming.LID
 	}
@@ -156,12 +160,19 @@ func (uc *UsersCache) SetGroup(g *Group) {
 	uc.groups[g.ID] = cloneGroup(g)
 }
 
-// SetGroups replaces the entire cached group snapshot atomically.
+// SetGroups replaces the entire cached group snapshot atomically with defensive copies.
 func (uc *UsersCache) SetGroups(groups map[string]*Group) {
+	copied := make(map[string]*Group, len(groups))
+	for id, g := range groups {
+		if g != nil && id != "" {
+			copied[id] = cloneGroup(g)
+		}
+	}
+
 	uc.mu.Lock()
 	defer uc.mu.Unlock()
 
-	uc.groups = groups
+	uc.groups = copied
 }
 
 // DeleteGroup removes groupID from the group cache.
