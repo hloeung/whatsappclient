@@ -17,6 +17,16 @@ func (c *Client) CacheUser(u *User) {
 	c.Users.mu.Lock()
 	defer c.Users.mu.Unlock()
 
+	if canonical, ok := c.Users.lidToJID[u.JID]; ok && canonical != u.JID {
+		cp := *u
+		if cp.LID == "" {
+			cp.LID = u.JID
+		}
+
+		cp.JID = canonical
+		u = &cp
+	}
+
 	if u.LID != "" && u.JID != u.LID {
 		if oldLID, hasOld := c.Users.users[u.LID]; hasOld {
 			u = mergeUser(oldLID, u)
@@ -93,6 +103,10 @@ func (uc *UsersCache) Get(id string) *User {
 
 			return &cp
 		}
+	}
+
+	if strings.Contains(id, "@") {
+		return nil
 	}
 
 	if digits := normalizeDigits(id); digits != "" {

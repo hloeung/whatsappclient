@@ -9,6 +9,7 @@ import (
 
 	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/store"
+	"go.mau.fi/whatsmeow/types"
 )
 
 var devicePropsMu sync.Mutex
@@ -65,11 +66,43 @@ func (c *Client) linkInternal(ctx context.Context, phoneNumber, deviceName strin
 	}
 	defer rawDB.Close()
 
+	var (
+		linkLockMu sync.Mutex
+		linkLock   *sessionLock
+	)
+
+	defer func() {
+		linkLockMu.Lock()
+		l := linkLock
+		linkLock = nil
+		linkLockMu.Unlock()
+
+		if l != nil {
+			l.Release()
+		}
+	}()
+
 	devicePropsMu.Lock()
 	store.DeviceProps.Os = new(deviceName)
 
 	device := container.NewDevice()
 	wa := whatsmeow.NewClient(device, newWALogger(c.apiLogger, "whatsmeow"))
+	wa.PrePairCallback = func(jid types.JID, _, _ string) bool {
+		lock, lockErr := acquireSessionLock(c.cred.StatePath, jid.ToNonAD().String())
+		if lockErr != nil {
+			return false
+		}
+
+		linkLockMu.Lock()
+		if linkLock != nil {
+			linkLock.Release()
+		}
+
+		linkLock = lock
+		linkLockMu.Unlock()
+
+		return true
+	}
 
 	qrChan, err := wa.GetQRChannel(ctx)
 	if err != nil {

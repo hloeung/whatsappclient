@@ -66,7 +66,7 @@ type Client struct {
 	Ctx          context.Context
 	loginCancel  context.CancelFunc
 	stopCleanup  func() bool
-	loggedOut    bool
+	sessionGen   uint64
 	connectReady chan error
 
 	connected atomic.Bool
@@ -156,6 +156,10 @@ func (c *Client) Login(ctx context.Context) error {
 		return errors.New("whatsappclient: StatePath must be configured")
 	}
 
+	c.RLock()
+	gen := c.sessionGen
+	c.RUnlock()
+
 	rawDB, container, err := c.openStore(ctx, c.cred.StatePath)
 	if err != nil {
 		return err
@@ -197,7 +201,7 @@ func (c *Client) Login(ctx context.Context) error {
 	readyCh := make(chan error, 1)
 
 	c.Lock()
-	if c.loggedOut {
+	if c.sessionGen != gen {
 		c.Unlock()
 		cancel()
 
@@ -223,7 +227,7 @@ func (c *Client) Login(ctx context.Context) error {
 	handlerID := wa.AddEventHandler(c.handleWhatsAppEvent)
 
 	c.Lock()
-	if c.loggedOut || c.wa != wa {
+	if c.sessionGen != gen || c.wa != wa {
 		c.Unlock()
 		wa.RemoveEventHandler(handlerID)
 		cancel()
@@ -393,7 +397,7 @@ func (c *Client) teardownSession(expectedWA *whatsmeow.Client, expectedHandlerID
 // Logout disconnects whatsmeow, closes the SQLite store, and releases the session lock.
 func (c *Client) Logout(_ context.Context) error {
 	c.Lock()
-	c.loggedOut = true
+	c.sessionGen++
 	res := c.takeSessionResourcesLocked()
 	c.Unlock()
 
@@ -511,7 +515,10 @@ func (c *Client) loadDevice(ctx context.Context, container *sqlstore.Container, 
 		return devices[0], nil
 	}
 
-	normDigits := normalizeDigits(account)
+	normDigits := ""
+	if !strings.Contains(account, "@") {
+		normDigits = normalizeDigits(account)
+	}
 
 	for _, dev := range devices {
 		if dev.ID == nil {
